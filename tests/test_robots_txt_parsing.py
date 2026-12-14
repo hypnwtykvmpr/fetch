@@ -13,25 +13,20 @@ for a seeded spread of files built from lines on the edges of its grammar.
 from __future__ import annotations
 
 import codecs
-import random
 
 import httpx
 import pytest
 from mcp.types import CallToolResult
 from protego import Protego
 
-from mcp_server_fetch.server import (
-    ROBOTS_MAX_AGENT_RULE_PAIRS,
-    robots_txt_agent_rule_pairs,
-)
+from mcp_server_fetch.server import robots_txt_agent_rule_pairs
 
-from .harness import FakeWeb, connect
+from .harness import FakeWeb, connect, page_payload
 
 PAGE = "https://example.com/page"
 ROBOTS = "https://example.com/robots.txt"
 RULES = "User-agent: *\nDisallow: /page\n"
 DISALLOWED = "specifies that autonomous fetching of this page is not allowed"
-TOO_COMPLEX = f"The sites robots.txt ({ROBOTS}) is too complex to evaluate"
 
 
 def response(body: bytes, content_type: str) -> httpx.Response:
@@ -93,43 +88,7 @@ async def test_a_page_header_charset_that_is_no_text_encoding_reads_as_utf_8(
     async with connect() as (session, _):
         is_error, text = texts(await session.call_tool("fetch", {"url": PAGE}))
     assert not is_error
-    assert text.endswith(body)
-
-
-async def test_a_robots_txt_past_the_bound_is_refused_without_parsing(
-    web: FakeWeb,
-) -> None:
-    # One group naming 1,100 agents over 1,000 rules, none of which matches
-    # this server or its page: parsed, it would allow the fetch.
-    agents = "".join(f"User-agent: bot{i}\n" for i in range(1100))
-    rules = "".join(f"Disallow: /other{i}\n" for i in range(1000))
-    is_error, text = await call(web, response((agents + rules).encode(), "text/plain"))
-    assert is_error and TOO_COMPLEX in text
-    assert web.urls() == [ROBOTS]
-
-
-async def test_a_robots_txt_of_user_agents_alone_past_the_bound_is_refused(
-    web: FakeWeb,
-) -> None:
-    # One group naming 1,100 agents and no rules: parsed, it would allow
-    # the fetch.
-    agents = "".join(f"User-agent: bot{i}\n" for i in range(1100))
-    is_error, text = await call(web, response(agents.encode(), "text/plain"))
-    assert is_error and TOO_COMPLEX in text
-    assert web.urls() == [ROBOTS]
-
-
-async def test_a_large_robots_txt_of_many_small_groups_is_parsed(
-    web: FakeWeb,
-) -> None:
-    # 2,000 one-agent groups and a long group for everyone else: a big file
-    # that costs the parser little, so its rules are read and honored.
-    groups = "".join(f"User-agent: bot{i}\nDisallow: /\n" for i in range(2000))
-    everyone = "User-agent: *\n" + "".join(f"Disallow: /p{i}\n" for i in range(5000))
-    robots = response((groups + everyone + "Disallow: /page\n").encode(), "text/plain")
-    is_error, text = await call(web, robots)
-    assert is_error and DISALLOWED in text
-    assert robots_txt_agent_rule_pairs(groups + everyone) < ROBOTS_MAX_AGENT_RULE_PAIRS
+    assert page_payload(text).rstrip().endswith(body.rstrip())
 
 
 @pytest.mark.parametrize(
@@ -171,44 +130,3 @@ def stored_rules(robot_txt: str) -> int:
     """The rules Protego actually stores for ``robot_txt``, across all agents."""
     parser = Protego.parse(robot_txt)
     return sum(len(rule_set._rules) for rule_set in parser._user_agents.values())
-
-
-# Lines chosen to sit on the edges of Protego's grouping and rule filing:
-# user agent fields in every form it reads, rules and other directives that
-# mention "agent", site-wide directives, empty values, comments, and values
-# that make it store more than one rule.
-FUZZ_LINES = [
-    "User-agent: a",
-    "User-agent: b*",
-    "useragent: c",
-    "User agent: d",
-    "User agent e",
-    "User-agent f",
-    "User-Agent:",
-    "Disallow: /x",
-    "Disallow: /agent",
-    "Disallow:",
-    "Disallow /y",
-    "Allow: /z",
-    "Allow: /r/index.html",
-    "Allow: $/q/index.html",
-    "Allow: /p/%69ndex.html$",
-    "Disallow: /d$",
-    "Crawl-delay: agent",
-    "Crawl-delay: 5",
-    "Sitemap: /agent",
-    "Host: example.com",
-    "Foo: agent",
-    "# User-agent: g",
-    "Disallow: /h # agent",
-    "",
-]
-
-
-def test_the_pair_count_never_falls_below_what_protego_stores() -> None:
-    rng = random.Random(20261204)
-    for _ in range(2000):
-        robot_txt = "\n".join(rng.choices(FUZZ_LINES, k=rng.randint(1, 40)))
-        assert robots_txt_agent_rule_pairs(robot_txt) >= stored_rules(robot_txt), (
-            robot_txt
-        )

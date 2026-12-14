@@ -1,54 +1,12 @@
-# Runs Mozilla's Readability.js (readabilipy's `ExtractArticle.js`) under
-# Node.js in a subprocess the server controls, instead of through readabilipy's
-# own wrapper (`simple_json_from_html_string(use_readability=True)`).
-#
-# readabilipy's wrapper had four defects for a stdio MCP server, each fixed
-# here rather than worked around at the call site:
-#
-# - No timeout (#5306). Its `subprocess.run` calls wait forever, so a Node.js
-#   or npm that hangs stalled the tool call. Every process here runs under a
-#   timeout, and on timeout its whole process tree is killed (a process group
-#   on POSIX, `taskkill /T` on Windows), so nothing is left running.
-# - Child output on fd 1 (#5310). Its `npm install` inherits the server's
-#   stdout, which over stdio is the JSON-RPC channel, and it `print`s Node's
-#   stderr to stdout on a failure. Here every child gets stdin from the null
-#   device (it must never read the server's JSON-RPC input either) and pipes
-#   for stdout and stderr; whatever a child prints is forwarded to stderr.
-# - npm not found on Windows (#5313). It runs a bare `npm`, which Windows'
-#   `CreateProcess` does not resolve to `npm.cmd`. Here `node` and `npm` are
-#   resolved to a full path with `find_on_path`, which honours `PATHEXT`.
-#
-# `find_on_path` walks only the absolute entries of `PATH`, never the current
-# directory (#5752). `shutil.which` cannot be used for this: on Windows it
-# searches the working directory before `PATH` (Python 3.11 always, 3.12+
-# unless `NoDefaultCurrentDirectoryInExePath` is set), so a `node.exe` or
-# `npm.cmd` in the directory the server was started from would run instead.
-# For the same reason `taskkill` is started by its full path in System32, and
-# each child on Windows gets `NoDefaultCurrentDirectoryInExePath=1`, so that a
-# `cmd.exe` running `npm.cmd` does not look in its working directory either.
-# - A failed Readability.js run raised out of the tool call. Here any failure
-#   (no Node.js, an old one, no npm, a failed install, a timeout, a crash, bad
-#   output) returns None, and the caller falls back to readabilipy's
-#   pure-Python extractor, with the reason written to stderr.
-#
-# readabilipy >= 0.3.0 ships only `package.json` for its JavaScript and runs
-# `npm install` on first use, which reaches the npm registry during a tool call
-# (#4830). That stays the behaviour (the README states it), but the install now
-# runs at most once per process, under a lock and a timeout. It installs into
-# readabilipy's own `javascript` directory, so dependencies an operator
-# installed there ahead of time (the README says how) are found and nothing is
-# fetched.
-#
-# What a child produces is read only up to a limit: its stdout and stderr are
-# collected into bounded buffers (the rest is drained and dropped, so the child
-# is never blocked on a full pipe), and Readability.js's article.json is read
-# up to ARTICLE_LIMIT_BYTES, over which the run counts as failed.
-#
-# Everything here is synchronous: the caller runs extraction in a worker
-# thread (`asyncio.to_thread`), so the server's event loop never waits on it.
+"""Bound Readability.js subprocess output and keep it off the MCP stdio stream.
+
+Node is resolved to an absolute PATH entry and its dependencies are provisioned
+by the operator. Neither Node runner installs anything during a request.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import ntpath
 import os
@@ -67,15 +25,13 @@ from . import memory
 
 # How long one Readability.js run may take before it is killed.
 EXTRACT_TIMEOUT_SECONDS = 30.0
-# How long the one-time `npm install` of readabilipy's JavaScript may take.
-INSTALL_TIMEOUT_SECONDS = 120.0
 # How long `node -v` may take.
 VERSION_TIMEOUT_SECONDS = 10.0
 # How long cleanup after a timeout may wait: for `taskkill`, and for the
 # killed child to be reaped.
 KILL_TIMEOUT_SECONDS = 5.0
 # How much of a child's stdout, and of its stderr, is kept. It is only ever
-# logged (npm's progress, Node.js's error), so a megabyte is plenty.
+# logged, so a megabyte is plenty.
 OUTPUT_LIMIT_BYTES = 1024 * 1024
 # The most of Readability.js's article.json that is read: several times the
 # server's 5 MiB read limit, which an ordinary page's article stays well
@@ -270,7 +226,7 @@ def _run(
             # The time limit still bounds the child.
             _log(f"could not limit the memory of {Path(argv[0]).name}: {e}")
     try:
-        return _supervise(proc, argv, timeout, input, output_limit, memory_limit)
+        return supervise_process(proc, argv, timeout, input, output_limit, memory_limit)
     finally:
         release()
 
@@ -279,19 +235,27 @@ def _no_limit() -> None:
     return None
 
 
-def _supervise(
+def supervise_process(
     proc: subprocess.Popen[bytes],
     argv: list[str],
     timeout: float,
     input: bytes | None,
     output_limit: int | None,
     memory_limit: int | None,
+    *,
+    kill_tree: bool = True,
+    reject_oversize: bool = False,
 ) -> subprocess.CompletedProcess[str] | None:
-    """`_run`'s work once ``proc`` has started: feed it, collect its output,
-    and wait for it, killing it on a timeout or over its memory limit."""
+    """Feed and drain a child without retaining an unbounded amount of output.
+
+    An active extraction rejects overflow rather than using a truncated result.
+    Its outer worker owns the local process tree, so only Node is killed here.
+    """
     out, err = bytearray(), bytearray()
     limits = (
-        OUTPUT_LIMIT_BYTES if output_limit is None else output_limit,
+        OUTPUT_LIMIT_BYTES
+        if output_limit is None
+        else output_limit + int(reject_oversize),
         OUTPUT_LIMIT_BYTES,
     )
     # Threads, so that feeding a large input cannot deadlock against a child
@@ -311,12 +275,16 @@ def _supervise(
                 target=_feed, args=(proc.stdin, input, stop_feeding), daemon=True
             )
         )
+    deadline = time.monotonic() + timeout
     for reader in readers:
         reader.start()
-    stopped = _wait(proc, timeout, memory_limit)
+    stopped = _wait(proc, max(0.0, deadline - time.monotonic()), memory_limit)
     if stopped is not None:
         stop_feeding.set()
-        _kill_tree(proc)
+        if kill_tree:
+            _kill_tree(proc)
+        else:
+            proc.kill()
         # Reap the child, but do not wait for the readers: a descendant that
         # left its process group (or survived taskkill) can hold the pipes
         # open forever. The daemon readers end when the pipes close.
@@ -327,7 +295,12 @@ def _supervise(
         _log(f"{Path(argv[0]).name} {stopped} and was killed")
         return None
     for reader in readers:
-        reader.join(DRAIN_TIMEOUT_SECONDS)
+        reader.join(max(0.0, min(DRAIN_TIMEOUT_SECONDS, deadline - time.monotonic())))
+        if reader.is_alive():
+            stop_feeding.set()
+            return None
+    if reject_oversize and output_limit is not None and len(out) > output_limit:
+        return None
     return subprocess.CompletedProcess(
         argv,
         proc.returncode,
@@ -356,42 +329,20 @@ def _node_major(version: str) -> int | None:
 
 def _dependencies_installed(jsdir: Path) -> bool:
     modules = jsdir / "node_modules"
-    return all((modules / name / "package.json").is_file() for name in JS_DEPENDENCIES)
-
-
-def _install_dependencies(jsdir: Path) -> bool:
-    """`npm install` readabilipy's JavaScript dependencies; whether it worked."""
-    npm = find_on_path("npm")
-    if npm is None:
-        _log(
-            "npm was not found on PATH, so Readability.js's dependencies cannot be "
-            f"installed in {jsdir}; using the pure-Python extractor"
-        )
+    try:
+        digest = hashlib.sha256(
+            (modules / ".package-lock.json").read_bytes()
+        ).hexdigest()
+        stamp = (jsdir / ".fetch-node-deps.sha256").read_bytes()
+    except OSError:
         return False
-    _log(
-        f"installing Readability.js's dependencies with npm in {jsdir} (first use; "
-        "this contacts the npm registry)"
+    return stamp == f"{digest}\n".encode("ascii") and all(
+        (modules / name / "package.json").is_file() for name in JS_DEPENDENCIES
     )
-    done = _run(
-        [npm, "install", "--no-audit", "--no-fund"],
-        timeout=INSTALL_TIMEOUT_SECONDS,
-        cwd=jsdir,
-    )
-    if done is None:
-        return False
-    _forward(done.stdout)
-    _forward(done.stderr)
-    if done.returncode != 0 or not _dependencies_installed(jsdir):
-        _log(
-            f"npm install failed (exit {done.returncode}); using the pure-Python extractor"
-        )
-        return False
-    return True
 
 
 def _find_node() -> str | None:
-    """A Node.js ready to run `ExtractArticle.js`, installing its dependencies
-    if they are missing, or None (the reason is logged)."""
+    """Find a compatible Node.js with provisioned dependencies."""
     node = find_on_path("node")
     if node is None:
         _log("Node.js was not found on PATH; using the pure-Python extractor")
@@ -405,7 +356,10 @@ def _find_node() -> str | None:
         )
         return None
     jsdir = javascript_dir()
-    if not _dependencies_installed(jsdir) and not _install_dependencies(jsdir):
+    if not _dependencies_installed(jsdir):
+        _log(
+            "Readability.js dependencies are not provisioned; using the pure-Python extractor"
+        )
         return None
     return node
 
@@ -413,9 +367,8 @@ def _find_node() -> str | None:
 def node_path() -> str | None:
     """The Node.js to run Readability.js with, or None to use pure Python.
 
-    Probed once per process, under a lock, so concurrent first calls run one
-    `npm install` between them. A failed probe is not retried until the server
-    restarts, so a missing or broken Node.js costs one probe, not one per call.
+    Probed once per process under a lock. Installing dependencies is a separate
+    operator step; this helper never contacts the package registry.
     """
     global _probed, _node
     with _probe_lock:

@@ -1,0 +1,6 @@
+{
+  "repository": "https://github.com/modelcontextprotocol/servers.git",
+  "subdirectory": "src/fetch",
+  "source_commit": "172e0d52ae4add9ce7bbade3bfa842fce34157ce",
+  "extracted_baseline": "148ef471f30ce1bcd2e2d724d2eec34e5d411592"
+}

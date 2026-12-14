@@ -1,18 +1,4 @@
-"""How the fetch server is reached: stdio (the default) or Streamable HTTP (#576).
-
-`--transport streamable-http` serves the same server on one `/mcp` endpoint
-through the SDK's Streamable HTTP app, which answers 2026-07-28 and 2025-era
-clients alike. It listens on `HOST`:`PORT` from the environment, loopback:3001
-by default: the same variables, defaults and loopback-first posture as the
-TypeScript servers.
-
-A browser page may reach it only from a localhost Origin, whatever `HOST` is,
-as with the TypeScript servers' `localhostOriginValidation`. The SDK's own
-DNS-rebinding protection checks Origin only when it binds loopback, and its
-Host check cannot name the addresses of an interface `HOST` widens to, so the
-Origin check is this module's middleware; on loopback the SDK's Host and
-Origin checks still run behind it.
-"""
+"""Serve Fetch over stdio or a local Streamable HTTP endpoint."""
 
 import os
 from collections.abc import Mapping
@@ -32,10 +18,12 @@ DEFAULT_PORT = 3001
 def http_endpoint(env: Mapping[str, str] = os.environ) -> tuple[str, int]:
     """The host and port to listen on: `HOST` and `PORT`, else the defaults."""
     host = env.get("HOST") or DEFAULT_HOST
+    if host not in LOCALHOST_NAMES:
+        raise ValueError("HOST must be a loopback address or localhost")
     raw = env.get("PORT")
     if not raw:
         return host, DEFAULT_PORT
-    if not raw.isascii() or not raw.isdigit() or int(raw) > 65535:
+    if len(raw) > 5 or not raw.isascii() or not raw.isdigit() or int(raw) > 65535:
         raise ValueError(
             f"Invalid PORT {raw!r}: expected a whole number from 0 to 65535"
         )

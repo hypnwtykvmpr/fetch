@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 import anyio
 import pytest
+import uvicorn
 from mcp import Client
 
 import mcp_server_fetch
@@ -44,17 +45,25 @@ async def http_server(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[str]:
     port = free_port()
     monkeypatch.setenv("HOST", "127.0.0.1")
     monkeypatch.setenv("PORT", str(port))
+    servers: list[uvicorn.Server] = []
+    server_type = uvicorn.Server
+
+    def track_server(config: uvicorn.Config) -> uvicorn.Server:
+        server = server_type(config)
+        servers.append(server)
+        return server
+
+    monkeypatch.setattr(uvicorn, "Server", track_server)
     async with anyio.create_task_group() as tg:
         tg.start_soon(partial(serve, transport="streamable-http"))
-        with anyio.fail_after(10):
-            while True:
-                try:
-                    await (await anyio.connect_tcp("127.0.0.1", port)).aclose()
-                    break
-                except OSError:
+        try:
+            with anyio.fail_after(10):
+                while not servers or not servers[0].started:
                     await anyio.sleep(0.05)
-        yield f"http://127.0.0.1:{port}/mcp"
-        tg.cancel_scope.cancel()
+            yield f"http://127.0.0.1:{port}/mcp"
+        finally:
+            for server in servers:
+                server.should_exit = True
 
 
 @pytest.mark.parametrize(("mode", "negotiated"), ERAS)
@@ -72,7 +81,12 @@ def test_http_endpoint_defaults_to_loopback() -> None:
 
 
 def test_http_endpoint_reads_host_and_port() -> None:
-    assert http_endpoint({"HOST": "0.0.0.0", "PORT": "8080"}) == ("0.0.0.0", 8080)
+    assert http_endpoint({"HOST": "127.0.0.1", "PORT": "8080"}) == ("127.0.0.1", 8080)
+
+
+def test_http_endpoint_refuses_non_loopback_binding() -> None:
+    with pytest.raises(ValueError, match="HOST"):
+        http_endpoint({"HOST": "0.0.0.0"})
 
 
 @pytest.mark.parametrize("port", ["abc", "-1", "65536", "1.5", "٣"])
@@ -93,13 +107,22 @@ def test_main_passes_the_transport_to_serve(
     monkeypatch: pytest.MonkeyPatch, argv: list[str], transport: str
 ) -> None:
     monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.delenv("HOST", raising=False)
     serve_mock = AsyncMock()
     with (
         patch.object(mcp_server_fetch, "serve", serve_mock),
         patch.object(sys, "argv", ["mcp-server-fetch", *argv]),
     ):
         mcp_server_fetch.main()
-    serve_mock.assert_awaited_once_with(None, False, None, False, None, True, transport)
+    serve_mock.assert_awaited_once_with(
+        custom_user_agent=None,
+        ignore_robots_txt=False,
+        proxy_url=None,
+        allow_private_ips=False,
+        use_readability_js=True,
+        lock_sanitization=False,
+        **({"transport": transport} if transport != "stdio" else {}),
+    )
 
 
 @pytest.mark.parametrize(
@@ -141,7 +164,7 @@ def test_origin_allowed(origin: str | None, allowed: bool) -> None:
 
 
 async def test_middleware_refuses_a_foreign_origin_whatever_the_host() -> None:
-    """The check does not depend on the bind address, so it holds under HOST=0.0.0.0."""
+    """Reject a non-loopback Origin before dispatching the request."""
     reached: list[str] = []
 
     async def app(scope: Any, receive: Any, send: Any) -> None:

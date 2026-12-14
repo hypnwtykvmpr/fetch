@@ -1,22 +1,16 @@
-from .allowlist import parse_allowed_host
-from .concurrency import (
-    DEFAULT_MAX_CONCURRENT_EXTRACTIONS,
-    MAX_CONCURRENT_EXTRACTIONS_ENV,
-    MAX_MAX_CONCURRENT_EXTRACTIONS,
-    MIN_MAX_CONCURRENT_EXTRACTIONS,
-    max_concurrent_extractions_from_env,
-    parse_max_concurrent_extractions,
-)
-from .server import serve
-from .timeout import (
-    DEFAULT_TIMEOUT_MS,
-    MAX_TIMEOUT_MS,
-    MIN_TIMEOUT_MS,
-    TIMEOUT_ENV,
-    parse_timeout_ms,
-    timeout_ms_from_env,
-)
-from .transport import TRANSPORTS, http_endpoint
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .server import serve as serve
+
+
+def __getattr__(name: str) -> Any:
+    # Lazy, so `python -I -m mcp_server_fetch._worker` (one per fetch) does not load the MCP SDK.
+    if name == "serve":
+        from .server import serve
+
+        return serve
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main():
@@ -24,6 +18,18 @@ def main():
     import argparse
     import asyncio
     import os
+
+    from . import server
+    from .allowlist import parse_allowed_host
+    from .timeout import (
+        DEFAULT_TIMEOUT_MS,
+        MAX_TIMEOUT_MS,
+        MIN_TIMEOUT_MS,
+        TIMEOUT_ENV,
+        parse_timeout_ms,
+        timeout_ms_from_env,
+    )
+    from .transport import TRANSPORTS, http_endpoint
 
     parser = argparse.ArgumentParser(
         description="give a model the ability to make web requests"
@@ -62,52 +68,44 @@ def main():
         help="Extract HTML with the pure-Python extractor only, never starting Node.js "
         "or npm (by default Readability.js is used when Node.js is on PATH)",
     )
+
     parser.add_argument(
-        "--max-concurrent-extractions",
-        type=parse_max_concurrent_extractions,
-        metavar="N",
-        help=f"Simplify at most N fetched pages at once, "
-        f"{MIN_MAX_CONCURRENT_EXTRACTIONS} to {MAX_MAX_CONCURRENT_EXTRACTIONS} "
-        f"(default: ${MAX_CONCURRENT_EXTRACTIONS_ENV}, else "
-        f"{DEFAULT_MAX_CONCURRENT_EXTRACTIONS}); more wait for a slot",
+        "--lock-sanitization",
+        action="store_true",
+        help="Refuse fetch calls with sanitize=false, so fetched pages are always sanitized",
     )
+
     parser.add_argument(
         "--transport",
         choices=TRANSPORTS,
         default="stdio",
-        help="How clients reach the server (default: stdio). streamable-http "
-        "listens on $HOST:$PORT, 127.0.0.1:3001 by default",
+        help="MCP transport (default: stdio)",
     )
 
     args = parser.parse_args()
-    # The server reads its timeout from the environment (see timeout.py), and
-    # the flag outranks a value already there; a bad value stops it here.
-    if args.timeout_ms is not None:
-        os.environ[TIMEOUT_ENV] = str(args.timeout_ms)
-    if args.max_concurrent_extractions is not None:
-        os.environ[MAX_CONCURRENT_EXTRACTIONS_ENV] = str(
-            args.max_concurrent_extractions
-        )
-    try:
-        timeout_ms_from_env()
-        max_concurrent_extractions_from_env()
-    except ValueError as e:
-        parser.error(str(e))
     if args.transport == "streamable-http":
-        # A bad HOST or PORT stops the server here, as a usage error.
         try:
             http_endpoint()
         except ValueError as e:
             parser.error(str(e))
+    if args.timeout_ms is not None:
+        os.environ[TIMEOUT_ENV] = str(args.timeout_ms)
+    try:
+        timeout_ms_from_env()
+    except ValueError as e:
+        parser.error(str(e))
+    # Looked up at call time, so a test may patch mcp_server_fetch.serve or mcp_server_fetch.server.serve.
+    serve = globals().get("serve", server.serve)
     asyncio.run(
         serve(
-            args.user_agent,
-            args.ignore_robots_txt,
-            args.proxy_url,
-            args.allow_private_ips,
-            args.allowed_hosts,
-            not args.no_readability_js,
-            args.transport,
+            custom_user_agent=args.user_agent,
+            ignore_robots_txt=args.ignore_robots_txt,
+            proxy_url=args.proxy_url,
+            allow_private_ips=args.allow_private_ips,
+            **({"allowed_hosts": args.allowed_hosts} if args.allowed_hosts else {}),
+            use_readability_js=not args.no_readability_js,
+            lock_sanitization=args.lock_sanitization,
+            **({"transport": args.transport} if args.transport != "stdio" else {}),
         )
     )
 

@@ -19,14 +19,11 @@
 # the destination on its side, so the proxy transports are left as httpx built
 # them and the request hook stays the (best-effort) check for that case.
 #
-# httpx has no public way to give its default transport a network backend
-# while it still reads the proxy environment variables (passing `transport=`
-# turns those off), so `pin_direct_connections` replaces the client's default
-# transport after construction, and fails loudly if httpx's internals are not
-# the shape it expects, rather than leave connections unpinned.
+# The fork passes a pinned transport directly for public-only requests and
+# refuses implicit proxy configuration in that mode.
 
 import asyncio
-import socket
+import contextlib
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any, cast
 
@@ -55,7 +52,20 @@ async def _close(streams: list[httpcore.AsyncNetworkStream]) -> None:
     """Close and forget every stream in ``streams``, even while cancelled."""
     with anyio.CancelScope(shield=True):
         while streams:
-            await streams.pop().aclose()
+            # A broken spare must not keep the remaining spare sockets open.
+            with contextlib.suppress(OSError, httpcore.NetworkError):
+                await streams.pop().aclose()
+
+
+def _interleave(addresses: Sequence[str]) -> list[str]:
+    """Keep each family's order while giving the other family an early turn."""
+    if not addresses:
+        return []
+    preferred_family = ":" in addresses[0]
+    first = [address for address in addresses if (":" in address) == preferred_family]
+    second = [address for address in addresses if (":" in address) != preferred_family]
+    mixed = [address for pair in zip(first, second) for address in pair]
+    return mixed + first[len(second) :] + second[len(first) :]
 
 
 class PinnedBackend(httpcore.AsyncNetworkBackend):
@@ -97,16 +107,16 @@ class PinnedBackend(httpcore.AsyncNetworkBackend):
         started = loop.time()
         try:
             resolved = await asyncio.wait_for(self._resolve(host), timeout)
-        except socket.gaierror as e:
-            # What the inner backend reports for a name it cannot resolve.
-            raise httpcore.ConnectError(str(e)) from e
         except TimeoutError as e:
             raise httpcore.ConnectTimeout(f"Timed out resolving {host}") from e
+        except (OSError, UnicodeError) as e:
+            # What the inner backend reports for a name it cannot resolve.
+            raise httpcore.ConnectError(str(e)) from e
         # getaddrinfo lists an address once per socket type.
         addresses = list(dict.fromkeys(resolved))
         self._vet(host, addresses)
 
-        waiting = list(addresses)
+        waiting = _interleave(addresses)
         attempts: set[asyncio.Task[httpcore.AsyncNetworkStream]] = set()
         failures: list[Exception] = []
         # Every stream an attempt produced is owned here until one is
@@ -115,42 +125,54 @@ class PinnedBackend(httpcore.AsyncNetworkBackend):
         spare: list[httpcore.AsyncNetworkStream] = []
         try:
             try:
-                while winner is None and (waiting or attempts):
-                    if waiting:
-                        # Each attempt gets what is left of the one connect
-                        # timeout, so trying several addresses does not
-                        # extend it.
-                        left = (
-                            None
-                            if timeout is None
-                            else timeout - (loop.time() - started)
-                        )
-                        attempts.add(
-                            loop.create_task(
-                                self._inner.connect_tcp(
-                                    waiting.pop(0),
-                                    port,
-                                    timeout=left,
-                                    local_address=local_address,
-                                    socket_options=socket_options,
+                async with asyncio.timeout(
+                    None if timeout is None else timeout - (loop.time() - started)
+                ):
+                    while winner is None and (waiting or attempts):
+                        if waiting:
+                            # Each attempt gets what is left of the one connect
+                            # timeout, so trying several addresses does not
+                            # extend it.
+                            left = (
+                                None
+                                if timeout is None
+                                else timeout - (loop.time() - started)
+                            )
+                            attempts.add(
+                                loop.create_task(
+                                    self._inner.connect_tcp(
+                                        waiting.pop(0),
+                                        port,
+                                        timeout=left,
+                                        local_address=local_address,
+                                        socket_options=socket_options,
+                                    )
                                 )
                             )
+                        # Wake on the first attempt to finish, or to start the
+                        # next address once this one has had its head start.
+                        done, attempts = await asyncio.wait(
+                            attempts,
+                            timeout=CONNECTION_ATTEMPT_DELAY if waiting else None,
+                            return_when=asyncio.FIRST_COMPLETED,
                         )
-                    # Wake on the first attempt to finish, or to start the
-                    # next address once this one has had its head start.
-                    done, attempts = await asyncio.wait(
-                        attempts,
-                        timeout=CONNECTION_ATTEMPT_DELAY if waiting else None,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for attempt in done:
-                        error = attempt.exception()
-                        if isinstance(error, Exception):
-                            failures.append(error)
-                        elif winner is None:
-                            winner = attempt.result()
-                        else:
-                            spare.append(attempt.result())
+                        for attempt in done:
+                            if attempt.cancelled():
+                                failures.append(
+                                    httpcore.ConnectError(
+                                        "Connection attempt cancelled"
+                                    )
+                                )
+                                continue
+                            error = attempt.exception()
+                            if isinstance(error, Exception):
+                                failures.append(error)
+                            elif winner is None:
+                                winner = attempt.result()
+                            else:
+                                spare.append(attempt.result())
+            except TimeoutError as e:
+                raise httpcore.ConnectTimeout(f"Timed out connecting to {host}") from e
             finally:
                 # Attempts still running lost the race, or the caller gave
                 # up. Shielded, so a caller's timeout (an anyio cancel scope,
@@ -185,9 +207,9 @@ class PinnedBackend(httpcore.AsyncNetworkBackend):
         timeout: float | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        # A Unix socket has no name to resolve. The server never asks for one.
-        return await self._inner.connect_unix_socket(
-            path, timeout=timeout, socket_options=socket_options
+        # The server's public-address policy only admits vetted IP destinations.
+        raise httpcore.ConnectError(
+            "Unix sockets are outside the public-address policy"
         )
 
     async def sleep(self, seconds: float) -> None:
@@ -214,22 +236,3 @@ class PinnedTransport(httpx.AsyncHTTPTransport):
             keepalive_expiry=_KEEPALIVE_EXPIRY,
             network_backend=backend,
         )
-
-
-def pin_direct_connections(
-    client: httpx.AsyncClient, resolve: Resolver, vet: Vetter
-) -> None:
-    """Make ``client``'s direct connections go only to vetted addresses.
-
-    Replaces the client's default transport, the one used for every request
-    no proxy applies to, with a `PinnedTransport`. Proxy transports are left
-    alone (see the top of this file). Raises ``TypeError`` when the client
-    is not built the way this relies on, so a future httpx cannot silently
-    drop the pinning.
-    """
-    if not isinstance(getattr(client, "_transport", None), httpx.AsyncHTTPTransport):
-        raise TypeError(
-            "Cannot pin connections to the checked addresses: this version of "
-            "httpx does not expose its default transport as expected"
-        )
-    client._transport = PinnedTransport(PinnedBackend(resolve, vet))
